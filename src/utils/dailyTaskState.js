@@ -157,24 +157,64 @@ export async function fillHangUpTime({
  * @param {Function} [fetchConfig] Fetch implementation for the official CDN.
  * @returns {Promise<object>} Validated task definitions and point-reward thresholds.
  */
+const CONFIG_BASE = "https://xxz-xyzw-res.hortorgames.com";
+
+/**
+ * Resolve the CDN-side data version.
+ *
+ * The game server's `system_getdatabundlever` value can drift out of sync with
+ * the version actually published on the CDN (observed 2026-12: server returned
+ * an old bundle version whose config.json had already been removed). The CDN
+ * publishes the authoritative version at `data/version.json`, so prefer that
+ * and fall back to the server-reported version only when it is unavailable.
+ *
+ * @param {object} tokenStore Live command transport.
+ * @param {string} tokenId Selected account identity.
+ * @param {Function} fetchConfig Fetch implementation for the official CDN.
+ * @returns {Promise<string>} A validated version string.
+ */
+async function resolveConfigVersion(tokenStore, tokenId, fetchConfig) {
+  // Preferred: authoritative version published by the CDN itself.
+  try {
+    const res = await fetchConfig(`${CONFIG_BASE}/data/version.json`, {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.ok) {
+      const body = await res.json();
+      const cdnVersion = body?.version;
+      if (typeof cdnVersion === "string" && /^[\w-]+$/.test(cdnVersion))
+        return cdnVersion;
+    }
+  } catch {
+    // fall through to server-reported version
+  }
+
+  // Fallback: version reported by the game server (legacy behavior).
+  try {
+    const response = await tokenStore.sendMessageWithPromise(
+      tokenId,
+      "system_getdatabundlever",
+      {},
+      15000,
+    );
+    const version = response?.dataBundleVer;
+    if (typeof version === "string" && /^[\w-]+$/.test(version)) return version;
+  } catch {
+    // fall through
+  }
+  throw new Error("无法获取有效的任务配置版本");
+}
+
 export async function loadDailyTaskConfig(
   tokenStore,
   tokenId,
   fetchConfig = globalThis.fetch,
 ) {
-  const response = await tokenStore.sendMessageWithPromise(
-    tokenId,
-    "system_getdatabundlever",
-    {},
-    15000,
-  );
-  const version = response?.dataBundleVer;
-  if (typeof version !== "string" || !/^[\w-]+$/.test(version))
-    throw new Error("服务器未提供有效的任务配置版本");
+  const version = await resolveConfigVersion(tokenStore, tokenId, fetchConfig);
   if (!configsByVersion.has(version)) {
     const loading = (async () => {
       const response = await fetchConfig(
-        `https://xxz-xyzw-res.hortorgames.com/data/${version}/config.json`,
+        `${CONFIG_BASE}/data/${version}/config.json`,
         { signal: AbortSignal.timeout(30000) },
       );
       if (!response.ok) throw new Error("官方任务配置读取失败");
